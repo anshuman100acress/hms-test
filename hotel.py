@@ -11,10 +11,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from policy import Plan, allocations, minutes, notice, response
+from policy import Plan, allocations, minutes, notice, response, suitable
 
 BASE = "https://ai-interview.azzurrohotels.com/api/hotel/v1"
 STATE = Path("state.json")
+WAIT_LIMIT = 30  # Hotel minutes after arrival
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -82,6 +83,7 @@ class Hotel:
         self.dirty, self.cleaning, self.repairs, self.repairing = {}, {}, {}, {}
         self.messages, self.answered = {}, set()
         self.unlocated = {}
+        self.last_wait_log = {}
         self.last_report, self.plan, self.alert = -100, Plan(), ""
         self.cooldown, self.last_override = {}, None
         self.progress = None
@@ -94,7 +96,10 @@ class Hotel:
         return data
 
     def post(self, path, body):
-        token = (path, str(body.get("message_id", body.get("room"))))
+        if path == "assign":
+            token = (path, (str(body["booking_id"]), int(body["room"])))
+        else:
+            token = (path, str(body.get("message_id", body.get("room"))))
         if self.cooldown.get(token, 0) > time.monotonic():
             return False
         try:
@@ -117,7 +122,9 @@ class Hotel:
             b.update(self.changes.get(bid, {}))
             status = str(b.get("status", "")).lower()
             if status in ("arrived", "waiting", "waiting_for_room"):
-                self.arrivals.setdefault(bid, minutes(b.get("arrival_time")) or self.now)
+                # The scheduled time may be hours before a late arrival.
+                # Prefer the event time, otherwise use the first observation.
+                self.arrivals.setdefault(bid, self.now)
             if status in ("cancelled", "canceled", "checked_out", "left", "no_show"):
                 self.departed.add(bid)
         self.last_report = self.now
@@ -250,6 +257,27 @@ class Hotel:
                 self.repairing[n] = self.now
                 del self.repairs[n]
 
+    def log_wait(self, bid, free, holds):
+        """Record blocked arrivals at most once per five hotel minutes."""
+        if self.now - self.last_wait_log.get(bid, -100) < 5:
+            return
+        self.last_wait_log[bid] = self.now
+        booking = self.bookings[bid]
+        self.log(
+            self.clock,
+            "Waiting for room",
+            bid,
+            {
+                "minutes": self.now - self.arrivals[bid],
+                "room_type": booking.get("room_type"),
+                "step_free": booking.get("step_free"),
+                "compatible_free": [r["room"] for r in free if suitable(booking, r)],
+                "held": sorted(holds),
+                "cleaning": sorted(self.cleaning),
+                "repairing": sorted(self.repairing),
+            },
+        )
+
     def work(self):
         self.poll()
         if self.now // 60 != self.last_report // 60 or any(
@@ -315,7 +343,16 @@ class Hotel:
 
         waiting, future = [], []
         for bid, b in self.bookings.items():
-            if bid in self.departed or not b.get("room_type"):
+            if bid in self.departed:
+                continue
+            arrived = bid in self.arrivals and bid not in occupants
+            if arrived and self.now - self.arrivals[bid] >= WAIT_LIMIT:
+                self.departed.add(bid)
+                self.log(self.clock, "Arrival wait expired", bid)
+                continue
+            if not b.get("room_type"):
+                if arrived:
+                    self.log_wait(bid, free, holds)
                 continue
             if bid in occupants:
                 if occupants[bid] in holds:
@@ -325,7 +362,13 @@ class Hotel:
             elif self.now <= (minutes(b.get("arrival_time")) or -1) <= self.now + 120:
                 future.append(b)
         waiting.sort(key=lambda b: self.arrivals.get(str(b["booking_id"]), self.now))
-        for i, r in allocations(waiting, future, free):
+        # Retry after a fresh snapshot. A rejection excludes only the failed
+        # pairing so other guests and alternative rooms remain eligible.
+        now = time.monotonic()
+        self.cooldown = {k: end for k, end in self.cooldown.items() if end > now}
+        blocked = {key for path, key in self.cooldown if path == "assign"}
+        assigned = {}
+        for i, r in allocations(waiting, future, free, blocked=blocked):
             b = waiting[i]
             bid = str(b["booking_id"])
             self.log(
@@ -345,6 +388,14 @@ class Hotel:
                 if bid in occupants:
                     self.dirty[occupants[bid]] = self.now
                 b["room"] = r["room"]
+                assigned[bid] = r["room"]
+
+        used = set(assigned.values())
+        remaining = [r for r in free if r["room"] not in used]
+        for b in waiting:
+            bid = str(b["booking_id"])
+            if bid not in occupants and bid not in assigned:
+                self.log_wait(bid, remaining, holds)
 
     def save(self):
         # One local checkpoint per day. No authentication data is serialized.

@@ -19,6 +19,15 @@ The simulator advances from 06:00 to 22:00 in five-minute steps. Its 20 rooms, b
 4. Review the score and mistakes on the interview page. Compare them with the local `hotel-*.jsonl` action log. Rehearse again if needed. Before another day, move any old `override.json` aside. Use `--new` to replace the previous checkpoint.
 5. Only when ready, start the one-time final on the interview page and use the same new-day command. Stay available for the full hour. Submit the GitHub URL and record your own explanation through the interview page.
 
+## Diagnose a waiting guest
+
+Look in the local `hotel-*.jsonl` file on the computer running Python. The interview score page lists outcomes. The local log records decisions.
+
+- `Waiting for room` shows the booking ID, minutes waiting, room requirements, compatible rooms left after assignment, notice holds, cleaning and repairs. The runner logs this at most once every five hotel minutes per waiting guest.
+- A missing `room_type` means the runner still needs booking details. An empty `compatible_free` list means there was no eligible room left in that snapshot. Check the notice and staff jobs before changing anything.
+- `rejected` records an API refusal. For three real seconds the matcher avoids that one booking and room combination. It can try another room or use the room for another guest on the next cycle.
+- `Arrival wait expired` marks the 30-minute limit for a guest still without a room. The runner stops scheduling that arrival. It uses the arrival event time, or the first observation of a waiting guest when no arrival event is available.
+
 ## Handle the notice
 
 Read the original text in the terminal immediately. The runner acts on recognized notices as soon as they arrive. It can clear named rooms or a floor, or hold a number of rooms by type and floor. It prefers vacant rooms, moves guests only for a hold, and prioritizes cleaning the held rooms. Check the `ready`, `pending` and `required` counts. Deadlines in the log are minutes after midnight. Holds stay in force until changed or the day ends.

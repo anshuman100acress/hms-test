@@ -35,6 +35,24 @@ class Policies(unittest.TestCase):
         )
         self.assertEqual(self.choice(booking(1), [105], [booking(2, step_free=True)]), [105])
 
+    def test_bigger_bed_and_booking_size(self):
+        comment = "My sister is joining me now, so we need a bigger bed than I booked."
+        self.assertEqual(self.choice(booking(1, comment=comment), [301, 303, 305]), [303])
+        self.assertEqual(
+            self.choice(
+                booking(1, "double", comment="We need a larger room than the double I booked."),
+                [303, 305],
+            ),
+            [305],
+        )
+        self.assertEqual(
+            self.choice(booking(1, comment="I don't need a bigger bed."), [301, 303]), [301]
+        )
+        self.assertEqual(
+            self.choice(booking(1, comment=comment, step_free=True), [101, 303]), [101]
+        )
+        self.assertEqual(self.choice(booking(1, comment=comment), [301]), [301])
+
     def test_joint_choice(self):
         result = allocations(
             [booking(1, comment="Room 105"), booking(2, "family", step_free=True)],
@@ -150,6 +168,79 @@ class Runner(unittest.TestCase):
         Path("override.json").unlink()
         self.runner.work()
         self.assertEqual(self.runner.plan.clear, {304})
+
+    def single_vacancy(self):
+        for n, r in self.sim.rooms.items():
+            if n != 301:
+                r["occupied_by"] = f"resident-{n}"
+        for bid in ("C", "D"):
+            self.sim.bookings[bid]["status"] = "waiting"
+
+    def test_expired_guest_cannot_starve_next_arrival(self):
+        self.single_vacancy()
+        self.sim.emit("guest.arrived", booking_id="C")
+        self.sim.now += 30
+        self.sim.emit("guest.arrived", booking_id="D")
+        self.runner.work()
+        self.assertEqual(self.sim.rooms[301]["occupied_by"], "D")
+        self.assertIn("C", self.runner.departed)
+
+    def test_booking_report_does_not_expire_a_late_arrival(self):
+        self.single_vacancy()
+        self.sim.now = 12 * 60
+        self.sim.report = [self.sim.bookings["D"].copy()]
+        self.runner.work()
+        self.assertEqual(self.sim.rooms[301]["occupied_by"], "D")
+
+    def test_rejection_does_not_block_room_for_another_guest(self):
+        self.single_vacancy()
+        self.sim.emit("guest.arrived", booking_id="C")
+        self.sim.now += 1
+        self.sim.emit("guest.arrived", booking_id="D")
+
+        def reject_first(path, body=None):
+            if path == "assign" and body["booking_id"] == "C":
+                raise APIError(409, "Cannot assign this booking")
+            return self.sim(path, body)
+
+        self.runner.api = reject_first
+        self.runner.work()
+        self.runner.work()
+        self.assertEqual(self.sim.rooms[301]["occupied_by"], "D")
+
+    def test_retry_another_room_after_rejection(self):
+        self.sim.bookings["C"]["status"] = "waiting"
+        self.sim.emit("guest.arrived", booking_id="C")
+
+        def reject_first(path, body=None):
+            if path == "assign" and body["room"] == 401:
+                raise APIError(409, "Unavailable")
+            return self.sim(path, body)
+
+        self.runner.api = reject_first
+        self.runner.work()
+        self.runner.work()
+        self.assertEqual(self.sim.rooms[402]["occupied_by"], "C")
+
+    def test_guest_can_still_check_in_after_29_minutes(self):
+        self.single_vacancy()
+        self.sim.emit("guest.arrived", booking_id="C")
+        self.sim.now += 29
+        self.runner.work()
+        self.assertEqual(self.sim.rooms[301]["occupied_by"], "C")
+
+    def test_waiting_for_accessible_room_is_logged(self):
+        self.single_vacancy()
+        self.sim.emit("guest.arrived", booking_id="B")
+        logs = []
+        self.runner.log = lambda *args: logs.append(args)
+        self.runner.work()
+        self.runner.work()
+        waits = [line for line in logs if line[1] == "Waiting for room"]
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(waits[0][2], "B")
+        self.assertEqual(waits[0][3]["compatible_free"], [])
+        self.assertIsNone(self.sim.rooms[301]["occupied_by"])
 
     def test_no_cleaning_occupied(self):
         self.sim.rooms[101]["occupied_by"] = "someone"

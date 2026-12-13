@@ -84,10 +84,16 @@ def preference(booking, room):
             penalty += 300 * (floor != 1)
         if re.search(r"no (?:room )?preference|any room|any floor", part):
             continue
+        # A comparison may mention the old room type, not the requested one.
+        if re.search(r"\b(?:bigger|larger|wider|more spacious) (?:bed|room)\b", part):
+            if not re.search(r"\b(?:no|not|don't|do not|won't|without)\b", part):
+                target = min(SIZE["family"], SIZE.get(booking.get("room_type"), 1) + 1)
+                penalty += 180 * (size < target)
+            continue
         for kind, rank in SIZE.items():
             if re.search(rf"\b{kind}\b", part):
                 penalty += 180 * ((size == rank) == avoid)
-        if re.search(r"extra (?:bed|space)|bigger room|larger room|two beds|twin beds", part):
+        if re.search(r"extra (?:bed|space)|two beds|twin beds", part):
             penalty += 180 * (size < 2)
     return penalty
 
@@ -133,14 +139,14 @@ def match(costs):
     return [(owner[k] - 1, k - 1) for k in range(1, m + 1) if owner[k]]
 
 
-def allocations(waiting, future, rooms):
+def allocations(waiting, future, rooms, *, blocked=frozenset()):
     """Include future demand in planning, but only assign guests who need rooms now."""
     people = waiting + future
     costs = []
     for i, b in enumerate(people):
         row = []
         for r in rooms:
-            if not suitable(b, r):
+            if not suitable(b, r) or (str(b["booking_id"]), int(r["room"])) in blocked:
                 row.append(10**9)
                 continue
             upgrade = SIZE[r["type"]] - SIZE[b["room_type"]]
