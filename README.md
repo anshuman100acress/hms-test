@@ -23,9 +23,10 @@ The simulator advances from 06:00 to 22:00 in five-minute steps. Its 20 rooms, b
 
 Look in the local `hotel-*.jsonl` file on the computer running Python. The interview score page lists outcomes. The local log records decisions.
 
+- `Booking report` logs the page count, unique booking count and response field names. If the report keeps returning only a few old stays, capture that line with the arrival and wait logs so the response format can be checked.
 - `Arrival event` records the booking ID and the arrival time received from the hotel. Keep a private copy of `state.json` with the corresponding log before starting another day if you need to investigate a score.
 - `Waiting for room` shows the booking ID, minutes waiting, room requirements, compatible rooms left after assignment, notice holds, cleaning and repairs. The runner logs this at most once every five hotel minutes per waiting guest.
-- A missing `room_type` means the runner still needs booking details. An empty `compatible_free` list means there was no eligible room left in that snapshot. Check the notice and staff jobs before changing anything.
+- A missing `room_type` means the runner lacks booking details. In this case an empty `compatible_free` list does **not** mean that the hotel is full. After 12 hotel minutes, if details are still missing, the runner requires family capacity for an unknown room type and floor 1 for unknown accessibility. If both are missing, only room 105 qualifies. A `Conservative room decision` uses these temporary requirements without modifying the underlying booking.
 - `rejected` records an API refusal. For three real seconds the matcher avoids that one booking and room combination. It can try another room or use the room for another guest on the next cycle.
 - `Arrival wait expired` marks the 30-minute limit for a guest still without a room. The runner stops scheduling that arrival. It uses the arrival event time, or the first observation of a waiting guest when no arrival event is available.
 
@@ -49,7 +50,7 @@ Use `{}` to release holds when allowed. Deleting the override restores the origi
 
 ## How decisions work
 
-- **Events and reports.** A cursor drains pages of up to 50 events. Booking changes override the hourly report. Cancellations and checkouts remove guests from consideration. Live rooms determine occupancy, cleanliness and active cleaners.
+- **Events and reports.** A cursor drains pages of up to 50 events. The runner follows booking report pagination hints, stops on repeated pages, and combines records by booking ID. Booking changes override the hourly report. Arrival forecasts accept both 24-hour and AM/PM times. Cancellations and checkouts remove guests from consideration. Live rooms determine occupancy, cleanliness and active cleaners.
 - **Rooms.** A minimum-cost matching algorithm considers waiting guests together with the next two hours of expected arrivals. Each guest can be matched to one room or wait. Too-small rooms and upper floors for step-free guests are excluded. Waiting is much more expensive for an actual arrival than a forecast. Among workable choices the program considers comments, unnecessary upgrades and preserving floor 1. It only posts assignments for arrived guests and necessary relocations.
 - **Staff and messages.** At most two cleaners and one repair job are scheduled at a time. Completion events free staff. Safety replies go first. Multiple topics can apply. Only safety and requests for reimbursement escalate. The program never approves refunds. General questions are referred to reception when hotel facts are unavailable.
 - **Reliability.** Requests are sequential with at least 230 ms between starts. A GET that receives HTTP 503 gets one retry after half a second. Writes skip this immediate retry. Persistent network failures back off and rate limits honor integer Retry-After delays. The checkpoint saves the event cursor and queues after each completed cycle. Interrupted writes can leave uncertainty about whether the server accepted an action. Check live state after a restart.

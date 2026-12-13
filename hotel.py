@@ -8,7 +8,7 @@ import time
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from policy import Plan, allocations, minutes, notice, response, suitable
@@ -73,6 +73,44 @@ def busy(room):
     return room.get("occupied_by") not in (None, "", False)
 
 
+def next_report_path(data, page_index, count):
+    """Follow pagination hints only on the fixed bookings endpoint."""
+    meta = data.get("pagination")
+    if not isinstance(meta, dict):
+        meta = data
+    for key in ("offset", "cursor", "after"):
+        token = meta.get("next_" + key)
+        if token not in (None, "", False):
+            return "bookings?" + urlencode({key: token})
+    token = meta.get("next_page", meta.get("next"))
+    if isinstance(token, str) and ("?" in token or "=" in token):
+        query = urlsplit(token).query if "?" in token else token
+        params = {
+            k: v
+            for k, v in parse_qsl(query)
+            if k in ("page", "offset", "limit", "after", "cursor", "page_size")
+        }
+        if params:
+            return "bookings?" + urlencode(params)
+    if token and not isinstance(token, bool):
+        return "bookings?" + urlencode({"page": token})
+    page = meta.get("page", page_index)
+    if not str(page).isdigit():
+        page = page_index
+    last = meta.get("total_pages", meta.get("pages"))
+    total = meta.get("total")
+    if (
+        meta.get("has_more")
+        or token is True
+        or (isinstance(last, int) and int(page) < last)
+        or (isinstance(total, int) and count < total)
+    ):
+        if "offset" in meta:
+            return "bookings?" + urlencode({"offset": count})
+        return "bookings?" + urlencode({"page": int(page) + 1})
+    return None
+
+
 class Hotel:
     def __init__(self, api, log=print, *, manual=True):
         self.manual = manual
@@ -123,11 +161,38 @@ class Hotel:
         return True
 
     def report(self):
-        data = self.read("bookings")
-        for entry in data["bookings"]:
-            bid = str(entry["booking_id"])
+        records = {}
+        path = "bookings"
+        seen = set()
+        while path and path not in seen:
+            try:
+                data = self.read(path)
+            except APIError as exc:
+                if not seen or exc.code not in (400, 404, 422):
+                    raise
+                self.log(self.clock, "Booking page unavailable", exc.code)
+                break
+            seen.add(path)
+            rows = data["bookings"]
+            size = len(records)
+            records.update((str(entry["booking_id"]), entry) for entry in rows)
+            if len(records) == size:
+                break
+            path = next_report_path(data, len(seen), len(records))
+        self.log(
+            self.clock,
+            "Booking report",
+            {"pages": len(seen), "bookings": len(records), "fields": sorted(data.keys())},
+        )
+        for bid, entry in records.items():
             b = self.bookings.setdefault(bid, {})
-            b.update(entry)
+            b.update(
+                {
+                    k: v
+                    for k, v in entry.items()
+                    if k not in ("room_type", "step_free") or v is not None
+                }
+            )
             b.update(self.changes.get(bid, {}))
             status = str(b.get("status", "")).lower()
             if status in ("arrived", "waiting", "waiting_for_room"):
@@ -155,6 +220,12 @@ class Hotel:
                 for k, v in patch.items()
                 if k not in ("status", "room")
             }
+            # Partial changes must not replace known room requirements with nulls.
+            patch = {
+                k: v
+                for k, v in patch.items()
+                if k not in ("room_type", "step_free") or v is not None
+            }
             self.changes.setdefault(bid, {}).update(patch)
             self.bookings.setdefault(bid, {"booking_id": d["booking_id"]}).update(patch)
         elif kind in ("booking.cancelled", "guest.checked_out"):
@@ -163,9 +234,13 @@ class Hotel:
                 self.dirty[int(d["room"])] = when
         elif kind == "guest.arrived":
             bid = str(d["booking_id"])
-            self.arrivals[bid] = when
-            self.log(self.clock, "Arrival event", bid, event.get("occurred_at"))
-            self.bookings.setdefault(bid, {"booking_id": d["booking_id"]})
+            booking = self.bookings.setdefault(bid, {"booking_id": d["booking_id"]})
+            for key in ("room_type", "step_free", "comment", "guest"):
+                if d.get(key) is not None and booking.get(key) is None:
+                    booking[key] = d[key]
+            if self.arrivals.get(bid) != when and bid not in self.departed:
+                self.arrivals[bid] = when
+                self.log(self.clock, "Arrival event", bid, event.get("occurred_at"))
         elif kind == "message.received":
             mid = str(d["message_id"])
             if mid not in self.answered:
@@ -294,8 +369,14 @@ class Hotel:
 
     def work(self):
         self.poll()
-        if self.now // 60 != self.last_report // 60 or any(
-            not self.bookings[k].get("room_type") for k in self.arrivals if k not in self.departed
+        missing = any(
+            (not self.bookings[k].get("room_type") or self.bookings[k].get("step_free") is None)
+            and not self.bookings[k].get("room")
+            for k in self.arrivals
+            if k not in self.departed
+        )
+        if self.now // 60 != self.last_report // 60 or (
+            missing and self.now - self.last_report >= 10
         ):
             self.report()
         if self.manual:
@@ -369,10 +450,17 @@ class Hotel:
                 self.departed.add(bid)
                 self.log(self.clock, "Arrival wait expired", bid)
                 continue
-            if not b.get("room_type"):
-                if arrived:
-                    self.log_wait(bid, free, holds)
-                continue
+            if not b.get("room_type") or b.get("step_free") is None:
+                # Leave time for late details, then match against the strictest
+                # possible requirements without changing the booking record.
+                if not arrived or self.now - self.arrivals[bid] < 12:
+                    if arrived:
+                        self.log_wait(bid, free, holds)
+                    continue
+                b = b | {
+                    "room_type": b.get("room_type") or "family",
+                    "step_free": b.get("step_free") is not False,
+                }
             if bid in occupants:
                 if occupants[bid] in holds:
                     waiting.append(b)
@@ -392,7 +480,7 @@ class Hotel:
             bid = str(b["booking_id"])
             self.log(
                 self.clock,
-                "Room decision",
+                "Room decision" if b is self.bookings[bid] else "Conservative room decision",
                 bid,
                 "from",
                 occupants.get(bid),
@@ -406,7 +494,7 @@ class Hotel:
             if self.post("assign", {"booking_id": b["booking_id"], "room": r["room"]}):
                 if bid in occupants:
                     self.dirty[occupants[bid]] = self.now
-                b["room"] = r["room"]
+                self.bookings[bid]["room"] = r["room"]
                 assigned[bid] = r["room"]
 
         used = set(assigned.values())

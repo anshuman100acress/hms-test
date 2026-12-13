@@ -7,7 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from hotel import APIError, Client, Hotel
-from policy import allocations, match, notice, response
+from policy import allocations, match, minutes, notice, response
 from simulate import Simulation, booking, rehearse
 
 INSPECTION = (
@@ -24,6 +24,19 @@ class Policies(unittest.TestCase):
         return [
             r["room"] for _, r in allocations([guest], list(future), [self.rooms[n] for n in rooms])
         ]
+
+    def test_mixed_arrival_times(self):
+        for value, expected in [
+            ("6:45pm", 1125),
+            ("7:30 PM", 1170),
+            ("12:00am", 0),
+            ("12:00pm", 720),
+            ("18:00", 1080),
+            ("13:05pm", None),
+            ("25:10", None),
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(minutes(value), expected)
 
     def test_capacity_and_access(self):
         self.assertEqual(self.choice(booking(1, "family", step_free=True), [101, 103, 205]), [])
@@ -200,6 +213,100 @@ class Runner(unittest.TestCase):
         self.assertEqual(len(self.runner.bookings), 102)
         self.assertIn("1", self.runner.departed)
         self.assertTrue(self.runner.bookings["1"]["step_free"])
+
+    def test_booking_pages_recover_six_missing_arrivals(self):
+        # Eight older bookings on page one, then more stays and six prebooked arrivals.
+        residents = [booking(f"resident-{i}", status="in_house") for i in range(16)]
+        guests = [
+            booking(f"guest-{i}", kind, arrival, status="booked", step_free=(i == 0))
+            for i, (arrival, kind) in enumerate(
+                [
+                    ("13:20", "double"),
+                    ("14:08", "single"),
+                    ("14:38", "family"),
+                    ("16:25", "single"),
+                    ("17:13", "double"),
+                    ("20:12", "single"),
+                ]
+            )
+        ]
+        pages = [residents[:8], residents[8:], guests]
+
+        def paged(path, body=None):
+            if not path.startswith("bookings"):
+                return self.sim(path, body)
+            page = int(path.split("=")[1]) if "?" in path else 1
+            return {
+                "bookings": pages[page - 1],
+                "next_page": page + 1 if page < 3 else None,
+                "hotel_time": self.runner.clock,
+            }
+
+        self.runner.api = paged
+        for b in guests:
+            self.sim.now = minutes(b["arrival_time"])
+            bid = b["booking_id"]
+            self.sim.bookings[bid] = b | {"status": "waiting"}
+            self.sim.emit("guest.arrived", booking_id=bid)
+            self.runner.work()
+            self.assertIsNotNone(self.sim.bookings[bid]["room"], bid)
+        self.assertEqual(len(self.runner.bookings), 22)
+        self.assertEqual(len({self.sim.bookings[b["booking_id"]]["room"] for b in guests}), 6)
+
+    def test_duplicate_booking_page_does_not_loop(self):
+        calls = []
+
+        def repeated_page(path, body=None):
+            calls.append(path)
+            return {"bookings": self.sim.report, "next_page": len(calls) + 1}
+
+        self.runner.api = repeated_page
+        self.runner.report()
+        self.assertEqual(calls, ["bookings", "bookings?page=2"])
+        self.assertEqual(len(self.runner.bookings), len(self.sim.report))
+
+    def test_report_with_page_count_and_stale_change(self):
+        pages = {"bookings": [booking("X")], "bookings?page=2": [booking("B", "single")]}
+        self.runner.api = lambda path, body=None: {"bookings": pages[path], "total_pages": 2}
+        self.runner.event(
+            {
+                "type": "booking.changed",
+                "data": {"booking_id": "B", "changes": {"room_type": "family"}},
+            }
+        )
+        self.runner.report()
+        self.assertEqual(self.runner.bookings["B"]["room_type"], "family")
+        self.assertEqual(self.runner.bookings["B"]["guest"], "Guest B")
+
+    def test_arrival_without_report_uses_available_event_fields(self):
+        self.sim.report = []
+        b = self.sim.bookings["B"]
+        b["status"] = "waiting"
+        self.sim.emit("guest.arrived", booking_id="B", room_type="family", step_free=True)
+        self.runner.work()
+        self.assertEqual(b["room"], 105)
+
+    def test_null_change_cannot_erase_access_and_size(self):
+        self.sim.bookings["B"]["status"] = "waiting"
+        self.sim.emit(
+            "booking.changed", booking_id="B", changes={"room_type": None, "step_free": None}
+        )
+        self.sim.emit("guest.arrived", booking_id="B")
+        self.runner.work()
+        self.assertEqual(self.sim.rooms[105]["occupied_by"], "B")
+
+    def test_no_details_can_only_use_accessible_family_room(self):
+        self.sim.report = []
+        self.sim.bookings["B"]["status"] = "waiting"
+        self.sim.emit("guest.arrived", booking_id="B")
+        self.sim.rooms[105]["occupied_by"] = "resident"
+        self.runner.work()
+        self.assertIsNone(self.sim.bookings["B"]["room"])
+        self.sim.now += 15
+        self.sim.rooms[105]["occupied_by"] = None
+        self.runner.work()
+        self.assertEqual(self.sim.bookings["B"]["room"], 105)
+        self.assertNotIn("room_type", self.runner.bookings["B"])
 
     def test_restart(self):
         self.sim.emit(

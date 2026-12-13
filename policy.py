@@ -20,8 +20,15 @@ NUM = r"(?:[1-4](?:st|nd|rd|th)?|ground|first|second|third|fourth|top|one|two|th
 
 
 def minutes(value):
-    match = re.search(r"(\d{1,2}):(\d\d)", str(value))
-    return int(match[1]) * 60 + int(match[2]) if match else None
+    match = re.search(r"(?<!\d)(\d{1,2}):([0-5]\d)(?!\d)\s*([ap]m)?", str(value), re.IGNORECASE)
+    if not match:
+        return None
+    hour = int(match[1])
+    if match[3]:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if match[3].lower() == "pm" else 0)
+    return hour * 60 + int(match[2]) if hour < 24 else None
 
 
 def normalize(text):
