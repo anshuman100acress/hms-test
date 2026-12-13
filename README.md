@@ -23,6 +23,7 @@ The simulator advances from 06:00 to 22:00 in five-minute steps. Its 20 rooms, b
 
 Look in the local `hotel-*.jsonl` file on the computer running Python. The interview score page lists outcomes. The local log records decisions.
 
+- `Arrival event` records the booking ID and the arrival time received from the hotel. Keep a private copy of `state.json` with the corresponding log before starting another day if you need to investigate a score.
 - `Waiting for room` shows the booking ID, minutes waiting, room requirements, compatible rooms left after assignment, notice holds, cleaning and repairs. The runner logs this at most once every five hotel minutes per waiting guest.
 - A missing `room_type` means the runner still needs booking details. An empty `compatible_free` list means there was no eligible room left in that snapshot. Check the notice and staff jobs before changing anything.
 - `rejected` records an API refusal. For three real seconds the matcher avoids that one booking and room combination. It can try another room or use the room for another guest on the next cycle.
@@ -30,7 +31,7 @@ Look in the local `hotel-*.jsonl` file on the computer running Python. The inter
 
 ## Handle the notice
 
-Read the original text in the terminal immediately. The runner acts on recognized notices as soon as they arrive. It can clear named rooms or a floor, or hold a number of rooms by type and floor. It prefers vacant rooms, moves guests only for a hold, and prioritizes cleaning the held rooms. Check the `ready`, `pending` and `required` counts. Deadlines in the log are minutes after midnight. Holds stay in force until changed or the day ends.
+Read the original text in the terminal immediately. The runner acts on recognized notices as soon as they arrive. It can clear named rooms or a floor, or hold a number of rooms by type and floor. It prefers vacant rooms, moves guests only for a hold, and prioritizes cleaning the held rooms. Check the `ready`, `pending` and `required` counts. Deadlines in the log are minutes after midnight. When a notice gives a clear duration such as “at 16:42 and stay that way for one hour”, the runner releases the hold on the first cycle at or after 17:42. Check `release_minutes` in the notice log. If no duration is recognized, the hold stays in force until changed or the day ends.
 
 If the interpretation is wrong, save **one** JSON object as `override.json` alongside the script. The runner rereads it every cycle. For example, to clear 301 and 304, use
 
@@ -51,7 +52,7 @@ Use `{}` to release holds when allowed. Deleting the override restores the origi
 - **Events and reports.** A cursor drains pages of up to 50 events. Booking changes override the hourly report. Cancellations and checkouts remove guests from consideration. Live rooms determine occupancy, cleanliness and active cleaners.
 - **Rooms.** A minimum-cost matching algorithm considers waiting guests together with the next two hours of expected arrivals. Each guest can be matched to one room or wait. Too-small rooms and upper floors for step-free guests are excluded. Waiting is much more expensive for an actual arrival than a forecast. Among workable choices the program considers comments, unnecessary upgrades and preserving floor 1. It only posts assignments for arrived guests and necessary relocations.
 - **Staff and messages.** At most two cleaners and one repair job are scheduled at a time. Completion events free staff. Safety replies go first. Multiple topics can apply. Only safety and requests for reimbursement escalate. The program never approves refunds. General questions are referred to reception when hotel facts are unavailable.
-- **Reliability.** Requests are sequential with at least 230 ms between starts. Network failures back off and rate limits honor integer Retry-After delays. The checkpoint saves the event cursor and queues after each completed cycle. Interrupted writes can leave uncertainty about whether the server accepted an action. Check live state after a restart.
+- **Reliability.** Requests are sequential with at least 230 ms between starts. A GET that receives HTTP 503 gets one retry after half a second. Writes skip this immediate retry. Persistent network failures back off and rate limits honor integer Retry-After delays. The checkpoint saves the event cursor and queues after each completed cycle. Interrupted writes can leave uncertainty about whether the server accepted an action. Check live state after a restart.
 - **Limitations.** English rules can miss paraphrases or misunderstand a notice. Real API data may differ from the sample shapes inferred from the brief, especially booking changes and occupant identifiers. A fully occupied hotel, missing booking details, or too many simultaneous jobs can prevent meeting deadlines. Practice against the real service before the final.
 
 ## Review your run

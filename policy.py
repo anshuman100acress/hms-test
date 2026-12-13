@@ -165,6 +165,7 @@ class Plan:
     floor: int | None = None
     kind: str | None = None
     deadline: int | None = None
+    release_at: int | None = None
     understood: bool = False
 
     def holds(self, rooms):
@@ -221,6 +222,23 @@ def notice(text):
         r"entire|whole|all|clos|evacuat|clear|out of|no (?:guests|one)|every|move|empty", t
     ):
         plan.clear = {100 * f + i for f in levels for i in range(1, 6)}
+    # Only infer an end when the duration is tied to the inspection time.
+    # A readiness deadline alone says nothing about when a room can reopen.
+    duration = re.search(
+        r"\b(?:at|from|by) (\d{1,2}:\d\d) (?:and (?:stay|remain) "
+        r"(?:that way|so|empty and clean|clean and empty) )?for "
+        r"(an?|one|two|three|four|\d+) (?:hotel )?(hour|minute)s?\b",
+        t,
+    )
+    if duration and len(times) == 1:
+        value, unit = duration[2], duration[3]
+        length = (
+            int(value)
+            if value.isdigit()
+            else {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4}[value]
+        )
+        if length > 0:
+            plan.release_at = plan.deadline + length * (60 if unit == "hour" else 1)
     plan.understood = bool(plan.clear or plan.reserve)
     return plan
 

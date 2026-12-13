@@ -89,7 +89,16 @@ class Hotel:
         self.progress = None
 
     def read(self, endpoint, body=None):
-        data = self.api(endpoint, body)
+        try:
+            data = self.api(endpoint, body)
+        except APIError as exc:
+            # Repeat a transient read once without discarding the rest of the cycle.
+            # A write may have succeeded even if its response failed.
+            if exc.code != 503 or body is not None:
+                raise
+            self.log(self.clock, "Retrying GET after HTTP 503", endpoint)
+            time.sleep(0.5)
+            data = self.api(endpoint)
         if "hotel_time" in data:
             self.clock = data["hotel_time"]
             self.now = minutes(self.clock) or self.now
@@ -155,6 +164,7 @@ class Hotel:
         elif kind == "guest.arrived":
             bid = str(d["booking_id"])
             self.arrivals[bid] = when
+            self.log(self.clock, "Arrival event", bid, event.get("occurred_at"))
             self.bookings.setdefault(bid, {"booking_id": d["booking_id"]})
         elif kind == "message.received":
             mid = str(d["message_id"])
@@ -216,6 +226,10 @@ class Hotel:
                 raise ValueError("Unknown room")
             if type(p.reserve) is not int or not 0 <= p.reserve <= 20:
                 raise ValueError("Invalid reserve count")
+            if p.release_at is not None and (
+                type(p.release_at) is not int or not 0 <= p.release_at <= 1440
+            ):
+                raise ValueError("Invalid release time")
             if p.floor not in (None, 1, 2, 3, 4) or p.kind not in (
                 None,
                 "single",
@@ -293,8 +307,12 @@ class Hotel:
                 occupants.setdefault(bid, occupants[b["guest"]])
         self.handle_messages(occupants)
 
+        if self.plan.release_at is not None and self.now >= self.plan.release_at:
+            self.log(self.clock, "Notice hold ended", self.plan.release_at)
+            self.plan = Plan()
+            self.progress = None
         holds = self.plan.holds(rooms)
-        if self.alert:
+        if self.alert and (self.plan.clear or self.plan.reserve):
             ready = {
                 int(r["room"])
                 for r in rooms
@@ -317,6 +335,7 @@ class Hotel:
                         "pending": progress[1],
                         "required": progress[2],
                         "deadline_minutes": self.plan.deadline,
+                        "release_minutes": self.plan.release_at,
                     },
                 )
                 self.progress = progress

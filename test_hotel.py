@@ -10,6 +10,11 @@ from hotel import APIError, Client, Hotel
 from policy import allocations, match, notice, response
 from simulate import Simulation, booking, rehearse
 
+INSPECTION = (
+    "A safety inspector is coming. Rooms 202 and 305 must be empty and clean at 16:42 "
+    "and stay that way for one hour. Guests in those rooms need to be moved."
+)
+
 
 class Policies(unittest.TestCase):
     def setUp(self):
@@ -104,6 +109,19 @@ class Policies(unittest.TestCase):
         plan.reserve = 1
         self.assertEqual(plan.holds(list(self.rooms.values())), {304})
 
+    def test_inspection_duration(self):
+        plan = notice(INSPECTION)
+        self.assertEqual(plan.clear, {202, 305})
+        self.assertEqual(plan.deadline, 16 * 60 + 42)
+        self.assertEqual(plan.release_at, 17 * 60 + 42)
+        self.assertEqual(
+            notice(INSPECTION.replace("one hour", "45 minutes")).release_at, 17 * 60 + 27
+        )
+        self.assertIsNone(notice("Room 305 must be clean by 16:42.").release_at)
+        self.assertIsNone(
+            notice("Room 305 must be empty by 16:42. Someone will call for one hour.").release_at
+        )
+
     def test_notices(self):
         self.assertEqual(notice("Clear the entire 3rd floor by 17:25").clear, set(range(301, 306)))
         plan = notice("Please have two clean double rooms ready on floor 2 by 18:05")
@@ -125,6 +143,45 @@ class Runner(unittest.TestCase):
 
         os.chdir(tmp.name)
         self.addCleanup(os.chdir, original)
+
+    def test_inspection_releases_only_after_full_hour_even_after_resume(self):
+        self.sim.now = 16 * 60 + 42
+        self.sim.rooms[202]["clean"] = True
+        self.sim.emit("notice", text=INSPECTION)
+        self.runner.work()
+        self.runner.save()
+        restored = Hotel(self.sim, lambda *args: None)
+        restored.restore()
+        for n in (105, 205, 405):
+            self.sim.rooms[n]["occupied_by"] = "resident-" + str(n)
+        self.sim.now = 17 * 60 + 41
+        self.sim.bookings["F"] = booking("F", "family", status="waiting")
+        self.sim.emit("booking.created", **self.sim.bookings["F"])
+        self.sim.emit("guest.arrived", booking_id="F")
+        restored.work()
+        self.assertIsNone(self.sim.rooms[305]["occupied_by"])
+        self.sim.now += 1
+        restored.work()
+        self.assertEqual(self.sim.rooms[305]["occupied_by"], "F")
+        self.sim.now += 1
+        restored.work()
+        self.assertEqual(self.sim.rooms[305]["occupied_by"], "F")
+
+    def test_retry_temporary_read_error_only(self):
+        calls = []
+
+        def flaky(path, body=None):
+            calls.append(path)
+            if len(calls) == 1 or body is not None:
+                raise APIError(503, "Unavailable")
+            return self.sim(path, body)
+
+        self.runner.api = flaky
+        with patch("hotel.time.sleep"):
+            self.runner.poll()
+            with self.assertRaises(APIError):
+                self.runner.post("assign", {"booking_id": "D", "room": 301})
+        self.assertEqual(calls, ["events?after=0", "events?after=0", "assign"])
 
     def test_full_day(self):
         sim = rehearse(lambda *args: None)
