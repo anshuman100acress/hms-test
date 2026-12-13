@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.env*
+hotel-*.jsonl
+override.json
+state.json
+.venv/
+state.json.tmp
